@@ -1,0 +1,244 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>ETI PDF → JSON Parser (Multi‑Item)</title>
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <style>
+    body {
+      font-family: system-ui, Arial, sans-serif;
+      display: grid; place-items: center;
+      min-height: 100vh; margin: 0; background: #f2f2f2;
+    }
+    #dropbox {
+      width: 360px; height: 360px; border: 3px dashed #555;
+      border-radius: 12px; background: #fff; color: #555;
+      display: grid; place-items: center; text-align: center; padding: 20px;
+    }
+    #dropbox.drag { border-color:#0a6; color:#0a6; }
+    #dialog {
+      display:none; position:fixed; inset:0;
+      background:rgba(0,0,0,.4);
+      align-items:center; justify-content:center;
+    }
+    #dialogBox {
+      background:#fff; padding:24px;
+      border-radius:10px; width:340px;
+      text-align:center;
+    }
+    button { margin-top:12px; padding:10px 18px; font-size:16px; }
+  </style>
+</head>
+<body>
+
+<div id="dropbox">
+  <div>
+    <h2>DROP ETI PDF HERE</h2>
+    <p>We parse all items and copy JSON to clipboard.</p>
+  </div>
+</div>
+
+<div id="dialog">
+  <div id="dialogBox">
+    <p id="dialogMsg">Parsing Successful!</p>
+    <button onclick="window.close()">Close</button>
+  </div>
+</div>
+
+<script type="module">
+  import * as pdfjsLib from 'https://mozilla.github.io/pdf.js/build/pdf.mjs';
+  pdfjsLib.GlobalWorkerOptions.workerSrc =
+    'https://mozilla.github.io/pdf.js/build/pdf.worker.mjs';
+
+  const drop = document.getElementById("dropbox");
+  const dialog = document.getElementById("dialog");
+  const dialogMsg = document.getElementById("dialogMsg");
+
+  // Drag behavior
+  ["dragenter","dragover"].forEach(evt =>
+    drop.addEventListener(evt, e => {
+      e.preventDefault(); drop.classList.add("drag");
+    })
+  );
+  ["dragleave","drop"].forEach(evt =>
+    drop.addEventListener(evt, e => {
+      e.preventDefault(); drop.classList.remove("drag");
+    })
+  );
+
+  drop.addEventListener("drop", async (e) => {
+    e.preventDefault();
+
+    try {
+      const file = e.dataTransfer.files[0];
+      if (!file) throw new Error("No file dropped");
+      const buf = await file.arrayBuffer();
+
+      const task = pdfjsLib.getDocument({ data: buf });
+      const pdf = await task.promise;
+
+      let fullText = "";
+      for (let p = 1; p <= pdf.numPages; p++) {
+        const page = await pdf.getPage(p);
+        const tc = await page.getTextContent();
+        const pageText = tc.items.map(i => i.str).join("\n");
+        fullText += "\n" + pageText;
+      }
+
+      const parsed = parseETI(fullText);
+      const output = buildPowerAppsPreview(parsed);
+
+      await navigator.clipboard.writeText(JSON.stringify(output, null, 2));
+      dialogMsg.textContent = "Parsing Successful. JSON copied to clipboard.";
+      dialog.style.display = "flex";
+
+    } catch (err) {
+      dialogMsg.textContent = "ERROR: " + err.message;
+      dialog.style.display = "flex";
+    }
+  });
+
+
+  /* =====================================================
+     PARSER — Multi‑Item, tuned to Above PAR ETI text
+     ===================================================== */
+
+  function parseETI(text) {
+    const lines = text.split(/\r?\n/).map(s => s.trim()).filter(Boolean);
+    const plain = lines.join("\n");
+
+    // Header-level fields (shared by all items)
+    const turnIn = pick(plain, [/Turn-In Request #:\s*([A-Za-z0-9\-]+)/]);
+    const requestDate = pick(plain, [/Status Date\s*:\s*([0-9\/\-]+)/]);
+    const eil = pick(plain, [/EIL:\s*([A-Za-z0-9]+)/]);
+
+    // Requesting Service sometimes breaks "PRODUCT\nLINE"
+    const serviceRaw = pick(plain, [/Requesting Service:\s*([A-Za-z0-9 \-]+)/]);
+    let service = serviceRaw || null;
+    if (service && plain.includes("PRODUCT\nLINE")) service = "PATIENT CARE SVC PRODUCT LINE";
+
+    const requestorEmail = pick(plain, [
+      /Requestor Email:\s*([A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,})/
+    ]);
+
+    // Split into item sections on "Equipment Included"
+    const sections = splitItemSections(plain);
+
+    // Build items
+    const items = [];
+    const seenEE = new Set();
+
+    for (const section of sections) {
+      const description = pick(section, [/Description:\s*(.+)/]);
+      const serial = pick(section, [/Serial #:\s*([A-Za-z0-9\-]+)/]);
+      const model = pick(section, [/Model #:\s*(.+)/]);
+      const csn = pick(section, [/CSN:\s*([0-9\-]+)/]);
+      const cond = pick(section, [/Disposal Condition Code:\s*(.+)/]);
+      const assetValueStr = pick(section, [/Asset Value:\s*([\d\.]+)/]);
+      const assetValue = assetValueStr ? Number(assetValueStr) : null;
+
+      // All EE numbers in the section → 1 item per EE
+      const ees = matchAll(section, /EE#:\s*([0-9]+)/g);
+
+      if (ees.length === 0) {
+        // If no EE in this section, still create a single item (rare case)
+        items.push({
+          description, serial, model, csn, cond, assetValue, ee: null
+        });
+      } else {
+        for (const ee of ees) {
+          if (seenEE.has(ee)) continue;         // avoid duplicates across sections
+          seenEE.add(ee);
+          items.push({
+            description, serial, model, csn, cond, assetValue, ee
+          });
+        }
+      }
+    }
+
+    // Fallback: if there were no "Equipment Included" headings,
+    // try extracting EEs from the whole document
+    if (items.length === 0) {
+      const description = pick(plain, [/Description:\s*(.+)/]);
+      const serial = pick(plain, [/Serial #:\s*([A-Za-z0-9\-]+)/]);
+      const model = pick(plain, [/Model #:\s*(.+)/]);
+      const csn = pick(plain, [/CSN:\s*([0-9\-]+)/]);
+      const cond = pick(plain, [/Disposal Condition Code:\s*(.+)/]);
+      const assetValueStr = pick(plain, [/Asset Value:\s*([\d\.]+)/]);
+      const assetValue = assetValueStr ? Number(assetValueStr) : null;
+
+      const ees = matchAll(plain, /EE#:\s*([0-9]+)/g);
+      if (ees.length) {
+        for (const ee of ees) {
+          if (seenEE.has(ee)) continue;
+          seenEE.add(ee);
+          items.push({ description, serial, model, csn, cond, assetValue, ee });
+        }
+      } else {
+        // Last resort: single item, EE unknown
+        items.push({ description, serial, model, csn, cond, assetValue, ee: null });
+      }
+    }
+
+    return {
+      turnIn, requestDate, eil, service, requestorEmail, items
+    };
+  }
+
+  function splitItemSections(plain) {
+    const parts = plain.split(/(?:^|\n)\s*Equipment Included\s*(?:\n|$)/i);
+    // Keep only content after the first occurrence, if any
+    return parts.length > 1 ? parts.slice(1) : [];
+  }
+
+  function pick(text, regexList) {
+    for (const rx of regexList) {
+      const m = text.match(rx);
+      if (m) return (m[1] || "").trim();
+    }
+    return null;
+  }
+
+  function matchAll(text, rx) {
+    const out = [];
+    let m;
+    while ((m = rx.exec(text)) !== null) {
+      out.push((m[1] || "").trim());
+    }
+    return out;
+  }
+
+  /* =====================================================
+     CLEAN POWERAPPS INTAKE SCHEMA (multi‑item)
+     - field_16 = "Station Check"
+     - field_33 = "Pending Import"
+     - No field_10, field_19, field_20, field_22
+     ===================================================== */
+  function buildPowerAppsPreview(p) {
+    return {
+      TurnIn: p.turnIn || null,
+      RequestDate: p.requestDate || null,
+      Items: p.items.map(item => ({
+        field_1: p.turnIn,                    // TurnInNumber
+        EIL: p.eil || "",                     // New column
+        field_2: item.ee,                     // EE
+        field_3: item.serial,                 // SerialNumber
+        field_4: item.model,                  // ModelNumber
+        field_5: item.csn,                    // CSN
+        field_6: item.description,            // Description
+        field_7: item.assetValue,             // AssetValue
+        field_8: item.cond,                   // ConditionCode
+
+        field_14: p.requestorEmail,           // Requestor Email
+        field_13: p.requestDate,              // RequestDate
+        field_15: p.service,                  // Service Line
+
+        field_16: "Station Check",            // Intake workflow state
+        field_33: "Pending Import"            // Intake status
+      }))
+    };
+  }
+
+</script>
+</body>
+</html>
